@@ -1,8 +1,8 @@
 # NodeWatch
 
 NodeWatch é um projeto de estudo sobre agentes de monitoramento e sistemas
-distribuídos. Nesta primeira etapa, o coletor mede o uso de CPU da máquina
-local e imprime uma amostra em JSON.
+distribuídos. O coletor mede CPU, memória RAM, disco e tempo de
+atividade da máquina local. Cada execução imprime uma amostra em JSON.
 
 ## Como rodar
 
@@ -12,13 +12,18 @@ Com [uv](https://docs.astral.sh/uv/) instalado, rode na raiz do repositório:
 uv run nodewatch
 ```
 
-Exemplo de saída:
+## Exemplo de saída
 
 ```json
-{"cpu_pct": 14.4}
+{"cpu_pct": 6.5, "ram_pct": 59.8, "disk_pct": 59.2, "uptime_s": 11053}
 ```
 
-`cpu_pct` representa a porcentagem de utilização agregada das CPUs lógicas
-ao longo de dois segundos. A biblioteca `psutil` compara os tempos de CPU
-no início e no fim desse intervalo. O valor varia com a atividade da
-máquina. O programa encerra depois de imprimir a amostra.
+| Campo | O que mede |
+| --- | --- |
+| `cpu_pct` | Utilização agregada das CPUs lógicas em uma janela de dois segundos, em porcentagem. |
+| `ram_pct` | Porcentagem da RAM em uso, calculada a partir da memória total e da memória disponível. |
+| `disk_pct` | Porcentagem de uso do sistema de arquivos montado em `/`. |
+| `uptime_s` | Segundos inteiros desde a inicialização do sistema. |
+
+As métricas são coletadas com `psutil`. O programa encerra depois de
+imprimir a amostra.
