@@ -4,6 +4,7 @@ import signal
 import sys
 import time
 
+import httpx
 import psutil
 
 executando = True
@@ -20,17 +21,22 @@ signal.signal(signal.SIGTERM, tratador_sigterm)
 signal.signal(signal.SIGINT, tratador_sigterm)
 
 
-def get_intervalo() -> int:
+def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Script para coleta de métricas do servidor"
     )
     parser.add_argument(
         "--intervalo", type=int, default=5, help="Intervalo de cada coleta"
     )
+    parser.add_argument(
+        "--url-api",
+        type=str,
+        help="URL completa do endpoint de amostras",
+    )
     args = parser.parse_args()
     if args.intervalo < 1:
         parser.error("O intervalo deve ser de no mínimo um segundo")
-    return args.intervalo
+    return args
 
 
 def coletar_metricas() -> dict:
@@ -42,8 +48,22 @@ def coletar_metricas() -> dict:
     return metricas
 
 
+def envia_amostra(url_api: str | None, amostra: dict):
+    if url_api:
+        try:
+            resposta = httpx.post(
+                url_api,
+                json=amostra,
+                timeout=httpx.Timeout(5.0, connect=2.0),
+            )
+            resposta.raise_for_status()
+        except httpx.HTTPError as erro:
+            print(f"Falha no envio ({type(erro).__name__}): {erro}", file=sys.stderr)
+
+
 def main():
-    intervalo = get_intervalo()
+    args = get_args()
+    intervalo = args.intervalo
     proximo_inicio = time.monotonic()
 
     try:
@@ -56,7 +76,9 @@ def main():
             if not executando:
                 break
 
-            print(json.dumps(coletar_metricas()))
+            amostra = coletar_metricas()
+            print(json.dumps(amostra))
+            envia_amostra(args.url_api, amostra)
             fim_da_coleta = time.monotonic()
             proximo_inicio += intervalo
             while proximo_inicio < fim_da_coleta:
