@@ -1,14 +1,25 @@
 import argparse
 import json
+import pathlib
 import signal
 import sys
 import time
+import uuid
 
 import httpx
 import psutil
 
 executando = True
 sinal_recebido: int | None = None
+
+
+def carregar_ou_criar_id(caminho: pathlib.Path):
+    try:
+        return caminho.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        agent_id = str(uuid.uuid4())
+        caminho.write_text(agent_id + "\n", encoding="utf-8")
+        return agent_id
 
 
 def tratador_sigterm(signum, frame):
@@ -33,18 +44,25 @@ def get_args() -> argparse.Namespace:
         type=str,
         help="URL completa do endpoint de amostras",
     )
+    parser.add_argument(
+        "--arquivo-id",
+        type=pathlib.Path,
+        default=pathlib.Path("agent_file"),
+        help="Caminho do arquivo de gravação",
+    )
     args = parser.parse_args()
     if args.intervalo < 1:
         parser.error("O intervalo deve ser de no mínimo um segundo")
     return args
 
 
-def coletar_metricas() -> dict:
+def coletar_metricas(agent_id: str) -> dict:
     metricas = {}
     metricas["cpu_pct"] = psutil.cpu_percent(interval=2)
     metricas["ram_pct"] = psutil.virtual_memory().percent
     metricas["disk_pct"] = psutil.disk_usage("/").percent
     metricas["uptime_s"] = int(time.time() - psutil.boot_time())
+    metricas["agent_id"] = agent_id
     return metricas
 
 
@@ -63,6 +81,7 @@ def envia_amostra(url_api: str | None, amostra: dict):
 
 def main():
     args = get_args()
+    agent_id = carregar_ou_criar_id(args.arquivo_id)
     intervalo = args.intervalo
     proximo_inicio = time.monotonic()
 
@@ -76,7 +95,7 @@ def main():
             if not executando:
                 break
 
-            amostra = coletar_metricas()
+            amostra = coletar_metricas(agent_id)
             print(json.dumps(amostra))
             envia_amostra(args.url_api, amostra)
             fim_da_coleta = time.monotonic()

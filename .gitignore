@@ -1,3 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
+
+# Arquivos de identidade gerados pelo coletor
+/agent_file
+/.nodewatch/
