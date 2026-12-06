@@ -1,27 +1,41 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import UUID4, BaseModel, Field
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from pydantic import UUID4, AwareDatetime, BaseModel, Field
+from sqlalchemy import create_engine, text
+
+from nodewatch.db import criar_url_do_banco
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.engine = create_engine(criar_url_do_banco())
     ultimos_contatos: dict[UUID, datetime] = {}
     app.state.ultimos_contatos = ultimos_contatos
-    yield
+    try:
+        yield
+    finally:
+        app.state.engine.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
 
 
 class Amostra(BaseModel):
+    sample_id: UUID4
     cpu_pct: float = Field(ge=0, le=100)
     ram_pct: float = Field(ge=0, le=100)
     disk_pct: float = Field(ge=0, le=100)
     uptime_s: int = Field(ge=0)
+    collected_at: AwareDatetime
     agent_id: UUID4
+
+
+class AmostraOut(Amostra):
+    replayed: bool
 
 
 class Agente(BaseModel):
@@ -36,11 +50,61 @@ def montar_agente(agent_id: UUID, last_seen_at: datetime, agora: datetime) -> Ag
     return Agente(agent_id=agent_id, last_seen_at=last_seen_at, status=status)
 
 
+def montar_amostra_normalizada(amostra: Amostra) -> dict:
+    dados = amostra.model_dump()
+
+    for campo in ("cpu_pct", "ram_pct", "disk_pct"):
+        valor = Decimal(str(dados[campo]))
+        dados[campo] = valor.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return dados
+
+
 @app.post("/v1/samples")
-def receber_amostra(amostra: Amostra, request: Request) -> Amostra:
+def receber_amostra(
+    amostra: Amostra, request: Request, response: Response
+) -> AmostraOut:
+    campos = ("agent_id", "cpu_pct", "ram_pct", "disk_pct", "uptime_s", "collected_at")
+    dados = montar_amostra_normalizada(amostra)
+
+    with request.app.state.engine.begin() as conexao:
+        conexao.execute(
+            text("""
+                INSERT INTO agentes (agent_id, last_seen_at)
+                VALUES (:agent_id, now())
+                ON CONFLICT (agent_id) DO NOTHING;
+                """),
+            {"agent_id": amostra.agent_id},
+        )
+        resultado_insert = conexao.execute(
+            text("""
+                INSERT INTO amostras (sample_id, cpu_pct, ram_pct, disk_pct, uptime_s, agent_id, collected_at, received_at)
+                VALUES (:sample_id, :cpu_pct, :ram_pct, :disk_pct, :uptime_s, :agent_id, :collected_at, now())
+                ON CONFLICT (sample_id) DO NOTHING
+                RETURNING sample_id;
+                """),
+            dados,
+        )
+        replayed = resultado_insert.scalar_one_or_none() is None
+        if replayed:
+            consulta = text("""
+                SELECT cpu_pct, ram_pct, disk_pct, uptime_s,
+                    agent_id, collected_at, received_at
+                FROM amostras
+                WHERE sample_id = :sample_id
+            """)
+            resultado = conexao.execute(consulta, {"sample_id": amostra.sample_id})
+            gravada = resultado.mappings().one()
+            mesma_amostra = all(gravada[campo] == dados[campo] for campo in campos)
+            if not mesma_amostra:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Este sample_id já está associado a uma amostra com dados diferentes.",
+                )
+
     request.app.state.ultimos_contatos[amostra.agent_id] = datetime.now(UTC)
     print(request.app.state.ultimos_contatos[amostra.agent_id])
-    return amostra
+    response.status_code = status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+    return AmostraOut(**dados, replayed=replayed)
 
 
 @app.get("/v1/agent")

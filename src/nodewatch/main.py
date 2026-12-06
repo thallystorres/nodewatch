@@ -1,4 +1,5 @@
 import argparse
+import datetime
 import json
 import pathlib
 import signal
@@ -58,10 +59,12 @@ def get_args() -> argparse.Namespace:
 
 def coletar_metricas(agent_id: str) -> dict:
     metricas = {}
+    metricas["sample_id"] = str(uuid.uuid4())
     metricas["cpu_pct"] = psutil.cpu_percent(interval=2)
     metricas["ram_pct"] = psutil.virtual_memory().percent
     metricas["disk_pct"] = psutil.disk_usage("/").percent
     metricas["uptime_s"] = int(time.time() - psutil.boot_time())
+    metricas["collected_at"] = datetime.datetime.now(datetime.UTC).isoformat()
     metricas["agent_id"] = agent_id
     return metricas
 
