@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
+.env
 
 # Arquivos de identidade gerados pelo coletor
 /agent_file
