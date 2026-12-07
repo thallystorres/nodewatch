@@ -3,7 +3,8 @@
 NodeWatch é um projeto de estudo sobre agentes de monitoramento e sistemas
 distribuídos. O coletor mede CPU, memória RAM, disco e tempo de
 atividade da máquina local e imprime uma linha de JSON por amostra.
-Com `--url-api`, ele também envia as amostras por HTTP.
+Com `--url-api`, ele grava amostras pendentes no SQLite e as envia por HTTP.
+A API grava as amostras no PostgreSQL e reconhece reenvios pelo `sample_id`.
 
 ## Como rodar
 
@@ -36,25 +37,40 @@ mesmo coletor de diretórios diferentes.
 ## Exemplo de saída
 
 ```json
-{"cpu_pct": 6.5, "ram_pct": 59.8, "disk_pct": 59.2, "uptime_s": 11053, "agent_id": "7c3e0e35-c50c-4f07-b437-4b4ad7fa47e3"}
+{"sample_id": "459390e8-051b-4c35-975f-d1507bd10695", "cpu_pct": 6.5, "ram_pct": 59.8, "disk_pct": 59.2, "uptime_s": 11053, "collected_at": "2026-12-06T23:37:06.314301+00:00", "agent_id": "7c3e0e35-c50c-4f07-b437-4b4ad7fa47e3"}
 ```
 
 | Campo | O que representa |
 | --- | --- |
+| `sample_id` | UUID v4 gerado para cada amostra e reutilizado em todas as tentativas de envio. |
 | `cpu_pct` | Utilização agregada das CPUs lógicas em uma janela de dois segundos, em porcentagem. |
 | `ram_pct` | Porcentagem da RAM em uso, calculada a partir da memória total e da memória disponível. |
 | `disk_pct` | Porcentagem de uso do sistema de arquivos montado em `/`. |
 | `uptime_s` | Segundos inteiros desde a inicialização do sistema. |
+| `collected_at` | Horário da coleta em UTC, no formato ISO 8601. |
 | `agent_id` | UUID v4 persistente do coletor que enviou a amostra. |
 
 As métricas são coletadas com `psutil`.
 
 ## Enviar amostras para a API local
 
-Na raiz do repositório, inicie a API FastAPI com o Uvicorn.
+Para rodar a API, instale Docker com Docker Compose. Na raiz do repositório,
+crie um arquivo `.env` com as variáveis abaixo e escolha uma senha local.
+Use uma porta livre no host se a `5432` já estiver ocupada.
+
+```dotenv
+POSTGRES_USER=nodewatch
+POSTGRES_DB=nodewatch
+POSTGRES_PASSWORD=troque-esta-senha-local
+POSTGRES_PORT=5432
+```
+
+Suba o PostgreSQL, aplique as migrações e inicie a API com o Uvicorn.
 
 ```sh
-uv run uvicorn nodewatch.api:app --host 127.0.0.1 --port 8000
+docker compose up -d --wait db
+uv run --env-file .env alembic upgrade head
+uv run --env-file .env uvicorn nodewatch.api:app --host 127.0.0.1 --port 8000
 ```
 
 Em outro terminal, rode o coletor com a URL completa do endpoint.
@@ -63,39 +79,65 @@ Em outro terminal, rode o coletor com a URL completa do endpoint.
 uv run nodewatch --url-api http://127.0.0.1:8000/v1/samples
 ```
 
-A cada ciclo, o coletor imprime a amostra e envia os mesmos dados para
-`POST /v1/samples`. O HTTPX tem um limite de 2 segundos para abrir a conexão e
-de 5 segundos para cada espera por dados da resposta.
+A cada ciclo, o coletor imprime a amostra, grava-a em `my_database.db` no
+diretório de trabalho e envia os mesmos dados para `POST /v1/samples`. O HTTPX
+espera até 2 segundos para abrir a conexão e até 5 segundos por um trecho da
+resposta. Timeouts e erros de conexão permitem até três tentativas, contando a
+primeira. As pausas são de 0,5 s antes da segunda e 1 s antes da terceira.
+Erros de status HTTP encerram o envio daquela amostra.
 
-### Testar a validação
+O coletor remove a linha do SQLite quando recebe a confirmação da API. Se o
+envio falhar, a linha fica no arquivo. Ao iniciar com `--url-api`, o coletor
+tenta enviar a pendência mais antiga antes de começar as novas coletas.
+Inicie-o no mesmo diretório para recuperar essa fila. Coletores iniciados no
+mesmo diretório compartilham o arquivo. O modo de coleta local funciona sem
+PostgreSQL e sem criar a fila SQLite.
+
+### Testar validação e idempotência
 
 Os três percentuais devem ficar entre 0 e 100, inclusive, e `uptime_s` deve ser
-um inteiro maior ou igual a zero. A API exige um UUID v4 em `agent_id`. Com a
-API rodando, envie uma amostra válida e outra com `cpu_pct` acima do limite.
+um inteiro maior ou igual a zero. A API exige UUID v4 em `sample_id` e
+`agent_id`, e um fuso horário em `collected_at`.
+
+| Resposta | Resultado |
+| --- | --- |
+| `201 Created` | A API gravou uma amostra nova e retorna `replayed: false`. |
+| `200 OK` | A API reconheceu o mesmo `sample_id` com os mesmos dados e retorna `replayed: true`. |
+| `409 Conflict` | O `sample_id` já pertence a uma amostra com dados diferentes. A linha original é preservada. |
+| `422 Unprocessable Entity` | A amostra não passou na validação. |
+
+Com a API rodando, gere uma amostra com um ID novo e envie-a duas vezes.
 
 ```sh
-curl -i http://127.0.0.1:8000/v1/samples \
-  -H 'Content-Type: application/json' \
-  -d '{"cpu_pct":7.7,"ram_pct":59.0,"disk_pct":59.9,"uptime_s":2980,"agent_id":"7c3e0e35-c50c-4f07-b437-4b4ad7fa47e3"}'
-
-curl -i http://127.0.0.1:8000/v1/samples \
-  -H 'Content-Type: application/json' \
-  -d '{"cpu_pct":150,"ram_pct":59.0,"disk_pct":59.9,"uptime_s":2980,"agent_id":"7c3e0e35-c50c-4f07-b437-4b4ad7fa47e3"}'
+amostra=$(uv run python -c 'import json, uuid; from nodewatch.main import coletar_metricas; print(json.dumps(coletar_metricas(str(uuid.uuid4()))))')
+url=http://127.0.0.1:8000/v1/samples
+curl -i "$url" -H 'Content-Type: application/json' -d "$amostra"
+curl -i "$url" -H 'Content-Type: application/json' -d "$amostra"
 ```
 
-O primeiro envio recebe `200 OK` e a API devolve a amostra. O segundo recebe
-`422`, com `detail[0].loc` igual a `["body", "cpu_pct"]`.
+O primeiro `POST` retorna `201` e o segundo retorna `200`. Para obter `409`,
+edite um percentual no JSON mantendo o `sample_id` e envie de novo. Para
+obter `422`, envie um `cpu_pct` de `150` e confira `detail[0].loc` na resposta.
 
 ### Testar queda e retomada
 
-Com o coletor rodando, pressione `Ctrl+C` no terminal do Uvicorn. O coletor
-continua imprimindo amostras em `stdout` e registra `ConnectError` com
-`Connection refused` em `stderr`. Inicie o Uvicorn novamente. Os próximos
-envios voltam a aparecer no terminal da API com `200 OK`.
+Com um coletor rodando, pressione `Ctrl+C` no terminal do Uvicorn. Aguarde
+uma coleta com falhas de conexão em `stderr` e encerre também o coletor.
+Na raiz do repositório, consulte as amostras locais.
+
+```sh
+uv run python -m sqlite3 my_database.db 'SELECT sample_id, collected_at FROM amostras ORDER BY collected_at, sample_id;'
+```
+
+Suba a API novamente e rode o coletor no mesmo diretório com o mesmo
+`--arquivo-id`. Ele tenta primeiro a pendência mais antiga com o ID original.
+No log do Uvicorn, `201` indica a primeira gravação e `200` indica um reenvio
+reconhecido. Repita a consulta ao SQLite para verificar a remoção da linha
+confirmada.
 
 ## Consultar agentes
 
-Cada amostra válida atualiza o `last_seen_at` do seu `agent_id` em memória,
+Cada amostra aceita com `201` ou `200` atualiza o `last_seen_at` do seu `agent_id` em memória,
 com a hora UTC do servidor. Após reiniciar a API, a lista começa vazia e ganha
 entradas conforme os agentes enviam novas amostras válidas.
 
